@@ -1,0 +1,526 @@
+#!/usr/bin/env bash
+# h510-audio: correção de ruído, chiado e pipocos do headset Redragon Zeus Pro (H510-PRO)
+# quando usado no Linux pelo receptor USB sem fio (dongle, ID USB 040b:0897).
+#
+# Feito e testado com o Redragon Zeus Pro (H510-PRO). Outros modelos feitos sobre o mesmo
+# projeto, como o Redragon Zeus X RGB, podem funcionar, mas não foram testados (veja "Modelos e
+# outros receptores" no README).
+#
+# O que acontece: o receptor informa ao Linux uma faixa de volume impossível (de 0% a 100%,
+# só 0,00 dB a 0,39 dB). O Linux acredita nesses números, deixa o volume interno do receptor
+# em posições erradas e o som sai com ruído. O problema está no receptor, e não no fone: pelo
+# Bluetooth, que não passa pelo receptor, o som é limpo.
+#
+# O que o script faz:
+#   1. Cria um arquivo de configuração para o WirePlumber (o programa do Linux que decide como
+#      cada dispositivo de som é usado), mandando:
+#        - ignorar os números de volume do receptor e controlar o volume pelo computador;
+#        - usar o perfil "Estéreo analógico", e não o "Estéreo digital (IEC958)". Perfil é
+#          cada jeito de o receptor funcionar; IEC958 é o nome técnico do S/PDIF, uma saída
+#          digital por cabo óptico ou coaxial que o fone não tem;
+#        - não desligar o receptor para economizar energia e dar mais folga ao envio do som.
+#   2. Reinicia o sistema de som para a configuração valer.
+#   3. Ativa o perfil analógico, define o fone como saída padrão e põe o volume interno do
+#      receptor no máximo.
+#
+# O formato do arquivo depende da versão do WirePlumber: .conf a partir da 0.5 e .lua antes
+# dela. O script detecta a versão sozinho.
+#
+# Uso:
+#   h510-audio aplicar  -> aplica a correção (rode com o receptor USB conectado)
+#   h510-audio status   -> mostra se a correção está ativa
+#   h510-audio reset    -> desfaz a correção e apaga as preferências de som salvas, guardando
+#                          uma cópia em ~/.local/share/h510-audio/
+#   h510-audio detectar -> para outros modelos: procura o receptor, testa se ele tem o mesmo
+#                          problema e, se você confirmar, aplica a correção nele
+#   h510-audio desinstalar -> remove a correção e o script instalado em ~/.local/bin, sem
+#                          mexer nas preferências de som salvas
+#
+# Não precisa de sudo: tudo fica na pasta pessoal do usuário.
+set -euo pipefail
+
+# --- Configurações ---------------------------------------------------------------------------
+
+# Nome do arquivo de configuração criado (sem a extensão).
+NOME_CONF="50-h510"
+# Pastas do WirePlumber: configurações do usuário e preferências salvas (volumes, perfis etc.).
+WP_CONF_DIR="$HOME/.config/wireplumber"
+WP_STATE_DIR="$HOME/.local/state/wireplumber"
+# Onde a instalação do README põe o script; é o arquivo que o `desinstalar` apaga.
+SCRIPT_INSTALADO="$HOME/.local/bin/h510-audio"
+# Pasta onde o reset guarda a cópia do que remover, com data e hora no nome.
+BACKUP_DIR="$HOME/.local/share/h510-audio/backup-$(date +%Y%m%d-%H%M%S)"
+# Receptor que recebe a correção. Os valores abaixo são os do H510-PRO; se você escolheu outro
+# receptor com `h510-audio detectar`, eles são trocados pelos que estão em RECEPTOR_ARQ.
+RECEPTOR_ARQ="$HOME/.config/h510-audio/receptor"
+# ID USB do receptor.
+USBID="040b:0897"
+# Nome do receptor como aparece no `wpctl status` e nas Configurações de som.
+NOME="H510-PRO Wireless headset"
+# Como o receptor é chamado nas mensagens e no comentário do arquivo de configuração.
+ROTULO="H510"
+ROTULO_CONF="H510-PRO"
+# Nomes com que o Linux identifica o receptor. A regra vale para todo nome que contenha esse
+# trecho, mesmo que o final mude: no .conf, o ~ faz o nome ser buscado como expressão regular;
+# no .lua, o * no fim é um curinga.
+DEVICE_MATCH="alsa_card.usb-XiiSound_Technology_Corporation_H510-PRO*"
+NODE_MATCH="alsa_output.usb-XiiSound_Technology_Corporation_H510-PRO*"
+# Nome técnico do perfil "Estéreo analógico": saída estéreo (fone) + entrada mono (microfone).
+PERFIL="output:analog-stereo+input:mono-fallback"
+# Folga no envio do som ao receptor. Para aumentar: H510_HEADROOM=2048 h510-audio aplicar
+# Sempre que rodar `aplicar` de novo, repita a variável; sem ela, a folga volta para 1024.
+# Para conferir, rode `h510-audio status` e veja a linha api.alsa.headroom.
+HEADROOM="${H510_HEADROOM:-1024}"
+
+# --- Funções auxiliares ----------------------------------------------------------------------
+
+# Mostra a versão do WirePlumber instalada (ex.: 0.5.13).
+wp_versao() {
+    wireplumber --version 2>/dev/null | sed -n 's/.*libwireplumber \([0-9.]*\).*/\1/p' | head -1
+}
+
+# Responde "sim" se o WirePlumber for 0.5 ou mais novo (configuração em .conf).
+# Se não conseguir descobrir a versão, assume que é a nova.
+wp_e_novo() {
+    local v; v="$(wp_versao)"
+    [ -z "$v" ] && return 0
+    [ "$(printf '%s\n0.5\n' "$v" | sort -V | head -1)" = "0.5" ]
+}
+
+# Confere se os valores do receptor (USBID, NOME, DEVICE_MATCH, NODE_MATCH e PERFIL) têm o
+# formato esperado, para não gerar uma configuração quebrada.
+receptor_valido() {
+    [[ "$USBID" =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ && "$DEVICE_MATCH" =~ ^alsa_card\.[A-Za-z0-9_.:-]+\*$ \
+        && "$NODE_MATCH" =~ ^alsa_output\.[A-Za-z0-9_.:-]+\*$ && "$PERFIL" =~ ^[A-Za-z0-9:+_-]+$ \
+        && -n "$NOME" ]]
+}
+
+# Se o `detectar` salvou outro receptor, troca os valores do H510-PRO pelos dele.
+# O arquivo é lido linha a linha (CHAVE=valor), sem executar nada do que estiver nele.
+carregar_receptor() {
+    [ -f "$RECEPTOR_ARQ" ] || return 0
+    local k v
+    while IFS='=' read -r k v; do
+        case "$k" in
+            USBID|NOME|DEVICE_MATCH|NODE_MATCH|PERFIL) printf -v "$k" '%s' "$v" ;;
+        esac
+    done < "$RECEPTOR_ARQ"
+    if ! receptor_valido; then
+        echo "Arquivo ${RECEPTOR_ARQ/#$HOME/\~} com valores inválidos." >&2
+        echo "Rode de novo: h510-audio detectar (ou h510-audio reset, para voltar ao H510-PRO)" >&2
+        exit 1
+    fi
+    ROTULO="$NOME"
+    ROTULO_CONF="$NOME"
+}
+
+# Confere se a folga (H510_HEADROOM) é um número inteiro; se não for, para sem mudar nada.
+validar_headroom() {
+    if ! [[ "$HEADROOM" =~ ^[0-9]+$ ]]; then
+        echo "H510_HEADROOM deve ser um número inteiro (ex.: 2048), e não \"$HEADROOM\". Nada foi alterado." >&2
+        exit 1
+    fi
+}
+
+# Prepara um texto para ser procurado literalmente pelo awk/grep (sem que ( ) . etc. tenham
+# significado especial).
+literal() {
+    sed 's/[][\.*^$+?(){}|/]/\\&/g' <<<"$1"
+}
+
+# Descobre o número da placa de som do receptor procurando o ID USB dele (USBID).
+# Não mostra nada se o receptor não estiver conectado.
+card_h510() {
+    local c
+    for c in /proc/asound/card[0-9]*; do
+        if [ -f "$c/usbid" ] && [ "$(cat "$c/usbid")" = "$USBID" ]; then
+            c="$(basename "$c")"; echo "${c#card}"; return
+        fi
+    done
+}
+
+# Mostra os controles de volume de saída (fone) de uma placa, um por linha (ex.: 'PCM',0).
+controles_saida() {
+    local ctl
+    while IFS= read -r ctl; do
+        ctl="${ctl#Simple mixer control }"
+        amixer -c "$1" sget "$ctl" 2>/dev/null | grep -q 'Capabilities:.*pvolume' && echo "$ctl"
+    done < <(amixer -c "$1" scontrols 2>/dev/null)
+}
+
+# Põe o volume interno de saída do receptor em 100% e tira do mudo.
+# Com a correção, quem controla o volume é o computador; o receptor fica sempre no máximo.
+hw_volume_max() {
+    local c ctl; c="$(card_h510)"
+    if [ -z "$c" ]; then echo "  (receptor USB não conectado: volume interno não ajustado)"; return; fi
+    while IFS= read -r ctl; do
+        amixer -q -c "$c" sset "$ctl" playback 100% unmute 2>/dev/null || true
+    done < <(controles_saida "$c")
+    echo "  volume interno do receptor (placa $c) em 100%"
+}
+
+# Procura na lista do `wpctl status` a primeira linha que combina com o padrão recebido e
+# mostra o número dela (o número que identifica o item para os outros comandos `wpctl`).
+# A lista é lida inteira antes da busca, para o `wpctl` não ser interrompido no meio.
+id_wpctl() {
+    local lista
+    lista="$(wpctl status 2>/dev/null)" || true
+    PADRAO="$1" awk '$0 ~ ENVIRON["PADRAO"] && match($0, /[0-9]+\./) { print substr($0, RSTART, RLENGTH - 1); exit }' <<<"$lista"
+}
+
+# Descobre o número com que o WirePlumber identifica o receptor.
+id_device_h510() {
+    id_wpctl "$(literal "$NOME").*\\[alsa\\]"
+}
+
+# Ativa o perfil "Estéreo analógico" na hora, substituindo uma escolha salva antes nas
+# Configurações de som (como a "Saída digital (S/PDIF)", nome que o perfil digital tem lá),
+# e define o fone como saída padrão.
+ativar_perfil() {
+    local id idx sink
+    id="$(id_device_h510)"
+    [ -z "$id" ] && { echo "  (receptor USB não conectado: perfil não ajustado)"; return; }
+    # Cada perfil tem um número; procura o número do perfil analógico na lista do receptor.
+    # Se o receptor sumir no meio do caminho, a lista vem vazia e nada é mostrado.
+    idx="$(pw-dump "$id" 2>/dev/null | PERFIL="$PERFIL" python3 -c "
+import json, os, sys
+for o in json.load(sys.stdin)[:1]:
+    for p in ((o.get('info') or {}).get('params') or {}).get('EnumProfile', []):
+        if p.get('name') == os.environ['PERFIL']: print(p['index'])")" || true
+    [ -z "$idx" ] && { echo "  (perfil Estéreo analógico não encontrado no receptor)"; return; }
+    wpctl set-profile "$id" "$idx"
+    sleep 1
+    # Procura a saída do fone (o nome muda conforme o idioma do sistema) e a torna padrão.
+    sink="$(id_wpctl "$(literal "$NOME") (Estéreo analógico|Analog Stereo)")"
+    [ -n "$sink" ] && wpctl set-default "$sink"
+    if [ -n "$sink" ]; then
+        echo "  perfil Estéreo analógico ativado; o fone agora é a saída de som padrão"
+    else
+        echo "  perfil Estéreo analógico ativado, mas a saída do fone não foi encontrada para virar padrão"
+    fi
+}
+
+# Reinicia os programas de som para que a configuração nova seja lida.
+# O som para por alguns segundos.
+reiniciar_audio() {
+    echo "  reiniciando o sistema de som (o som pode parar por alguns segundos)..."
+    systemctl --user restart wireplumber pipewire pipewire-pulse
+    sleep 3
+}
+
+# Move um arquivo ou pasta para a pasta de backup, mantendo o mesmo caminho lá dentro,
+# para que possa ser recuperado depois. Não faz nada se o item não existir.
+backup() {
+    local alvo="$1" rel
+    [ -e "$alvo" ] || return 0
+    rel="${alvo#"$HOME"/}"
+    mkdir -p "$BACKUP_DIR/$(dirname "$rel")"
+    mv "$alvo" "$BACKUP_DIR/$rel"
+    echo "  guardado no backup: ~/$rel"
+}
+
+# --- Comandos --------------------------------------------------------------------------------
+
+# reset: remove a correção (inclusive a antiga em .lua) e as preferências de som salvas de
+# todos os dispositivos, guardando tudo no backup, e reinicia o som.
+cmd_reset() {
+    echo "Voltando o som ao padrão do sistema..."
+    backup "$WP_CONF_DIR/main.lua.d/$NOME_CONF.lua"
+    backup "$WP_CONF_DIR/wireplumber.conf.d/$NOME_CONF.conf"
+    # Preferências salvas pelo WirePlumber: volumes, perfis e saídas/entradas padrão.
+    backup "$WP_STATE_DIR"
+    # Receptor escolhido pelo `detectar` (sem ele, o script volta a valer para o H510-PRO).
+    backup "$RECEPTOR_ARQ"
+    rmdir "$(dirname "$RECEPTOR_ARQ")" 2>/dev/null || true
+    # Apaga as pastas de configuração que ficaram vazias (as que têm outros arquivos ficam).
+    rmdir "$WP_CONF_DIR/main.lua.d" "$WP_CONF_DIR/wireplumber.conf.d" "$WP_CONF_DIR" 2>/dev/null || true
+    reiniciar_audio
+    [ -d "$BACKUP_DIR" ] && echo "Cópia do que foi removido: $BACKUP_DIR"
+    echo "Pronto: som no padrão do sistema."
+    echo "Confira o volume e a saída/entrada padrão em Configurações → Som."
+}
+
+# desinstalar: remove a configuração (inclusive a antiga em .lua), o receptor escolhido pelo
+# `detectar` e o script instalado em ~/.local/bin, e reinicia o som. Não mexe nas preferências
+# de som salvas (para apagá-las também, rode o reset antes) nem faz backup.
+cmd_desinstalar() {
+    echo "Desinstalando o h510-audio..."
+    local f b
+    for f in "$WP_CONF_DIR/main.lua.d/$NOME_CONF.lua" "$WP_CONF_DIR/wireplumber.conf.d/$NOME_CONF.conf" \
+        "$RECEPTOR_ARQ"; do
+        [ -e "$f" ] && { rm -f "$f"; echo "  removido: ${f/#$HOME/\~}"; }
+    done
+    # Apaga as pastas que ficaram vazias (as que têm outros arquivos ficam).
+    rmdir "$(dirname "$RECEPTOR_ARQ")" 2>/dev/null || true
+    rmdir "$WP_CONF_DIR/main.lua.d" "$WP_CONF_DIR/wireplumber.conf.d" "$WP_CONF_DIR" 2>/dev/null || true
+    reiniciar_audio
+    # Apaga só o script instalado, e não o que estiver rodando: rodar `./h510-audio desinstalar`
+    # na pasta do projeto não apaga a cópia de lá.
+    if [ -e "$SCRIPT_INSTALADO" ]; then
+        rm -f "$SCRIPT_INSTALADO"
+        echo "  removido: ${SCRIPT_INSTALADO/#$HOME/\~}"
+    fi
+    echo "Pronto: correção removida."
+    echo "As preferências de som salvas (volumes, saída/entrada padrão) foram mantidas."
+    if [ -d "$(dirname "$BACKUP_DIR")" ]; then
+        b="$(dirname "$BACKUP_DIR")"
+        echo "Os backups do reset ficaram em ${b/#$HOME/\~}; se não precisar deles, pode apagar a pasta."
+    fi
+}
+
+# aplicar: cria a configuração no formato certo para a versão do WirePlumber, reinicia o som,
+# ativa o perfil analógico e põe o volume interno do receptor no máximo.
+cmd_aplicar() {
+    validar_headroom
+    local versao; versao="$(wp_versao)"
+    echo "Aplicando a correção do $ROTULO (WirePlumber ${versao:-versão desconhecida})..."
+    if wp_e_novo; then
+        mkdir -p "$WP_CONF_DIR/wireplumber.conf.d"
+        # Dentro deste texto, crase e $( precisam de \ na frente; sem ela, o bash executa o que estiver ali.
+        cat > "$WP_CONF_DIR/wireplumber.conf.d/$NOME_CONF.conf" <<EOF
+# Gerado por h510-audio: correção de ruído e pipocos do receptor USB do $ROTULO_CONF ($USBID).
+# Para desfazer, rode: h510-audio reset
+# Se você editar este arquivo, rodar \`h510-audio aplicar\` de novo desfaz as suas mudanças.
+monitor.alsa.rules = [
+  {
+    # Regra 1: vale para o receptor USB como um todo
+    matches = [ { device.name = "~$DEVICE_MATCH" } ]
+    actions = {
+      update-props = {
+        # volume controlado pelo computador, e não pelo receptor
+        api.alsa.soft-mixer = true
+        # ignorar a faixa de volume (dB) impossível que o receptor informa
+        api.alsa.ignore-dB  = true
+        # perfil Estéreo analógico, e não o Estéreo digital (IEC958, nome técnico do S/PDIF: saída
+        # digital por cabo óptico ou coaxial que o fone não tem). O digital aparece por uma regra
+        # genérica do Linux para placas de som USB
+        device.profile      = "$PERFIL"
+      }
+    }
+  }
+  {
+    # Regra 2: vale para a saída de som do fone
+    matches = [ { node.name = "~$NODE_MATCH" } ]
+    actions = {
+      update-props = {
+        # não desligar o receptor quando o som para: evita estalo quando o som começa/para
+        session.suspend-timeout-seconds = 0
+        # mais folga no envio do som ao receptor: evita pipocos durante a reprodução
+        api.alsa.headroom = $HEADROOM
+      }
+    }
+  }
+]
+EOF
+        echo "  configuração criada: ~/.config/wireplumber/wireplumber.conf.d/$NOME_CONF.conf"
+    else
+        mkdir -p "$WP_CONF_DIR/main.lua.d"
+        # Dentro deste texto, crase e $( precisam de \ na frente; sem ela, o bash executa o que estiver ali.
+        cat > "$WP_CONF_DIR/main.lua.d/$NOME_CONF.lua" <<EOF
+-- Gerado por h510-audio: correção de ruído e pipocos do receptor USB do $ROTULO_CONF ($USBID).
+-- Para desfazer, rode: h510-audio reset
+-- Se você editar este arquivo, rodar \`h510-audio aplicar\` de novo desfaz as suas mudanças.
+
+-- Regra 1: vale para o receptor USB como um todo
+table.insert(alsa_monitor.rules, {
+  matches = { { { "device.name", "matches", "$DEVICE_MATCH" } } },
+  apply_properties = {
+    -- volume controlado pelo computador, e não pelo receptor
+    ["api.alsa.soft-mixer"] = true,
+    -- ignorar a faixa de volume (dB) impossível que o receptor informa
+    ["api.alsa.ignore-dB"]  = true,
+    -- perfil Estéreo analógico, e não o Estéreo digital (IEC958, nome técnico do S/PDIF:
+    -- saída digital por cabo óptico ou coaxial que o fone não tem)
+    ["device.profile"]      = "$PERFIL",
+  },
+})
+
+-- Regra 2: vale para a saída de som do fone
+table.insert(alsa_monitor.rules, {
+  matches = { { { "node.name", "matches", "$NODE_MATCH" } } },
+  apply_properties = {
+    -- não desligar o receptor quando o som para: evita estalo quando o som começa/para
+    ["session.suspend-timeout-seconds"] = 0,
+    -- mais folga no envio do som ao receptor: evita pipocos durante a reprodução
+    ["api.alsa.headroom"] = $HEADROOM,
+  },
+})
+EOF
+        echo "  configuração criada: ~/.config/wireplumber/main.lua.d/$NOME_CONF.lua (WirePlumber anterior à 0.5)"
+    fi
+    echo "  folga no envio do som (headroom): $HEADROOM"
+    reiniciar_audio
+    ativar_perfil
+    hw_volume_max
+    echo "Pronto. Para conferir, rode: h510-audio status"
+    echo "Ou confira em Configurações → Som: a saída deve ser \"Saída analógica - $NOME\"."
+}
+
+# status: mostra a versão do WirePlumber, se a configuração existe, o volume interno do
+# receptor e as propriedades que o WirePlumber realmente aplicou.
+cmd_status() {
+    local versao; versao="$(wp_versao)"
+    echo "WirePlumber: ${versao:-versão desconhecida}  (formato: $(wp_e_novo && echo .conf || echo .lua))"
+    [ -f "$RECEPTOR_ARQ" ] && echo "Receptor escolhido pelo detectar: $NOME ($USBID)"
+    echo "Configs do $ROTULO:"
+    local f achou=0
+    for f in "$WP_CONF_DIR/main.lua.d/$NOME_CONF.lua" "$WP_CONF_DIR/wireplumber.conf.d/$NOME_CONF.conf"; do
+        [ -e "$f" ] && { echo "  ${f/#$HOME/\~}"; achou=1; }
+    done
+    [ "$achou" = 1 ] || echo "  nenhuma"
+    local c; c="$(card_h510)"
+    if [ -n "$c" ]; then
+        # Volume interno de saída do receptor: deve estar em 100% em todas as linhas.
+        echo "Mixer de hardware (placa $c):"
+        local ctl
+        while IFS= read -r ctl; do
+            amixer -c "$c" sget "$ctl" 2>/dev/null | grep -E ": Playback" | grep -v "Limits:" | sed 's/^ */  /' || true
+        done < <(controles_saida "$c")
+        # Deve mostrar ignore-dB e soft-mixer como "true".
+        echo "Propriedades aplicadas pelo WirePlumber:"
+        local id
+        id="$(id_device_h510)"
+        [ -n "$id" ] && wpctl inspect "$id" | grep -E "soft-mixer|ignore-dB" | sed 's/^ */  /' || echo "  (soft-mixer/ignore-dB não encontrados)"
+        # Deve mostrar "Estéreo analógico"; o * indica que é a saída padrão.
+        echo "Saída do dongle:"
+        wpctl status 2>/dev/null | grep -F "$NOME" | grep -vE "\[alsa\]|Mono| > " | sed 's/^[ │├└─]*/  /' \
+            || echo "  (nenhuma saída do receptor encontrada: confira o perfil em Configurações → Som)"
+        local node
+        node="$(id_wpctl "$(literal "$NOME") (Estéreo|Analog|Digital)")"
+        if [ -n "$node" ]; then
+            wpctl inspect "$node" | grep -E "suspend-timeout|headroom|disable-tsched" | sed 's/^ */  /' || true
+        fi
+    else
+        echo "Dongle $ROTULO não conectado."
+        [ -f "$RECEPTOR_ARQ" ] || echo "Se o seu fone é de outro modelo, rode: h510-audio detectar"
+    fi
+}
+
+# Faixa de volume (em dB) de cada controle de saída da placa, uma linha por controle:
+# nome<TAB>mínimo<TAB>máximo. Fica de fora o controle que não informa a faixa.
+faixas_db() {
+    local n
+    for n in $(amixer -c "$1" controls 2>/dev/null | grep "Playback Volume" | sed 's/^numid=\([0-9]*\).*/\1/'); do
+        amixer -c "$1" cget numid="$n" 2>/dev/null | LC_ALL=C awk '
+            /name=/ { match($0, /name=\x27[^\x27]*\x27/); nome = substr($0, RSTART + 6, RLENGTH - 7) }
+            /; type=/ { if (match($0, /min=-?[0-9]+/)) vmin = substr($0, RSTART + 4, RLENGTH - 4)
+                        if (match($0, /max=-?[0-9]+/)) vmax = substr($0, RSTART + 4, RLENGTH - 4) }
+            /dBminmax-min=/ { split($0, a, /dBminmax-min=|dB,max=|dB/); dmin = a[2]; dmax = a[3] }
+            /dBscale-min=/  { split($0, a, /dBscale-min=|dB,step=|dB/); dmin = a[2]; dmax = a[2] + a[3] * (vmax - vmin) }
+            END { if (dmin != "") printf "%s\t%.2f\t%.2f\n", nome, dmin, dmax }'
+    done
+}
+
+# detectar: para outros modelos. Lista as placas de som USB, mostra a faixa de volume do
+# receptor escolhido e, se for o mesmo problema do H510-PRO e você confirmar, aplica a correção.
+cmd_detectar() {
+    if [ ! -t 0 ]; then
+        echo "O detectar faz perguntas: rode-o direto no terminal." >&2; exit 1
+    fi
+    # Confere a folga antes das perguntas, para não gravar o receptor e depois falhar no aplicar.
+    validar_headroom
+    # Placas USB: número da placa, ID USB e o nome e a identificação que o WirePlumber dá a elas.
+    local info
+    info="$(pw-dump 2>/dev/null | python3 -c '
+import json, sys
+for o in json.load(sys.stdin):
+    p = (o.get("info") or {}).get("props") or {}
+    if o.get("type") == "PipeWire:Interface:Device" and "api.alsa.card" in p:
+        print(p["api.alsa.card"], p.get("device.name", ""), p.get("device.description", ""), sep="\t")
+')" || true
+    local -a placas ids nomes descs
+    local c n usbid dn desc
+    for c in /proc/asound/card[0-9]*; do
+        [ -f "$c/usbid" ] || continue
+        n="${c##*card}"; usbid="$(cat "$c/usbid")"
+        dn="$(awk -F'\t' -v n="$n" '$1 == n { print $2 }' <<<"$info")"
+        desc="$(awk -F'\t' -v n="$n" '$1 == n { print $3 }' <<<"$info")"
+        [ -n "$dn" ] || continue
+        placas+=("$n"); ids+=("$usbid"); nomes+=("$dn"); descs+=("$desc")
+    done
+    if [ "${#placas[@]}" -eq 0 ]; then
+        echo "Nenhuma placa de som USB encontrada. Conecte o receptor e rode de novo."; exit 1
+    fi
+    echo "Placas de som USB conectadas:"
+    local i
+    for i in "${!placas[@]}"; do
+        echo "  $((i + 1))) ${descs[$i]}  (ID USB ${ids[$i]}, placa ${placas[$i]})"
+    done
+    local resp
+    read -r -p "Qual é o receptor do seu fone? [1-${#placas[@]}] " resp
+    if ! [[ "$resp" =~ ^[0-9]+$ ]] || [ "$resp" -lt 1 ] || [ "$resp" -gt "${#placas[@]}" ]; then
+        echo "Resposta inválida. Nada foi alterado."; exit 1
+    fi
+    i=$((resp - 1))
+    echo
+    echo "Faixa de volume que o receptor informa ao Linux:"
+    local faixas
+    faixas="$(faixas_db "${placas[$i]}")"
+    if [ -z "$faixas" ]; then
+        echo "  nenhum volume de saída (fone) com faixa em dB."
+        echo "Este dispositivo não tem o problema que a correção resolve. Nada foi alterado."
+        return 0
+    fi
+    awk -F'\t' '{ printf "  %s: de %s a %s dB\n", $1, $2, $3 }' <<<"$faixas" | sed 's/\([0-9]\)\.\([0-9]\)/\1,\2/g'
+    if ! LC_ALL=C awk -F'\t' '$3 - $2 < 1 { achou = 1 } END { exit !achou }' <<<"$faixas"; then
+        echo "A faixa é normal (1 dB ou mais): a correção provavelmente não ajuda. Nada foi alterado."
+        return 0
+    fi
+    echo "Faixa menor que 1 dB: é o mesmo problema do H510-PRO."
+    # Nomes para as regras da configuração: sem o final "-00" (que muda conforme a porta USB) e
+    # com * no fim, no mesmo formato de DEVICE_MATCH e NODE_MATCH (veja o comentário deles).
+    local dmatch nmatch perfil
+    dmatch="$(sed 's/-[0-9]*$//' <<<"${nomes[$i]}")*"
+    nmatch="alsa_output.${dmatch#alsa_card.}"
+    # Perfil "Estéreo analógico" de maior prioridade entre os que o receptor oferece.
+    perfil="$(pw-dump 2>/dev/null | CARD="${placas[$i]}" python3 -c '
+import json, os, sys
+for o in json.load(sys.stdin):
+    p = (o.get("info") or {}).get("props") or {}
+    if o.get("type") == "PipeWire:Interface:Device" and str(p.get("api.alsa.card")) == os.environ["CARD"]:
+        ps = [x for x in o["info"]["params"].get("EnumProfile", []) if x["name"].startswith("output:analog-stereo")]
+        if ps: print(max(ps, key=lambda x: x.get("priority", 0))["name"])
+')" || true
+    if [ -z "$perfil" ]; then
+        echo "O receptor não tem o perfil Estéreo analógico. Nada foi alterado."; return 0
+    fi
+    echo "  nome: ${descs[$i]}"
+    echo "  perfil: $perfil"
+    read -r -p "Aplicar a correção neste receptor? [s/N] " resp
+    if [[ ! "$resp" =~ ^[sS]$ ]]; then
+        echo "Nada foi alterado."; return 0
+    fi
+    USBID="${ids[$i]}"; NOME="${descs[$i]}"; DEVICE_MATCH="$dmatch"; NODE_MATCH="$nmatch"; PERFIL="$perfil"
+    if ! receptor_valido; then
+        echo "O nome ou o perfil do receptor tem um formato que o script não sabe usar. Nada foi alterado."
+        exit 1
+    fi
+    ROTULO="$NOME"
+    ROTULO_CONF="$NOME"
+    mkdir -p "$(dirname "$RECEPTOR_ARQ")"
+    printf '%s\n' "USBID=$USBID" "NOME=$NOME" "DEVICE_MATCH=$DEVICE_MATCH" \
+        "NODE_MATCH=$NODE_MATCH" "PERFIL=$PERFIL" > "$RECEPTOR_ARQ"
+    echo "Receptor guardado em ${RECEPTOR_ARQ/#$HOME/\~}"
+    echo
+    cmd_aplicar
+}
+
+# O reset, o detectar e o desinstalar não leem o receptor salvo: assim continuam funcionando mesmo que o
+# arquivo dele esteja com problema (o reset o guarda no backup, o detectar grava um novo e o
+# desinstalar o apaga).
+case "${1:-}" in
+    reset)    cmd_reset ;;
+    aplicar)  carregar_receptor; cmd_aplicar ;;
+    status)   carregar_receptor; cmd_status ;;
+    detectar) cmd_detectar ;;
+    desinstalar) cmd_desinstalar ;;
+    *)
+        echo "Uso: $(basename "$0") {aplicar|status|reset|detectar|desinstalar}"
+        echo "  aplicar  aplica a correção (rode com o receptor USB conectado)"
+        echo "  status   mostra se a correção está ativa"
+        echo "  reset    desfaz a correção e apaga as preferências de som salvas (guarda uma cópia)"
+        echo "  detectar para outros modelos: testa o receptor e, se você confirmar, aplica a correção nele"
+        echo "  desinstalar remove a correção e o script (mantém as preferências de som salvas)"
+        exit 1
+        ;;
+esac
