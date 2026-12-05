@@ -122,6 +122,28 @@ validar_headroom() {
     fi
 }
 
+# Confere se os programas recebidos estão instalados; se faltar algum, mostra como instalá-lo
+# (com o nome do pacote no Ubuntu) e para sem mudar nada.
+checar_programas() {
+    local prog
+    local -a faltam=() pacotes=()
+    for prog in "$@"; do
+        command -v "$prog" >/dev/null 2>&1 && continue
+        faltam+=("$prog")
+        case "$prog" in
+            wpctl)   pacotes+=(wireplumber) ;;
+            pw-dump) pacotes+=(pipewire-bin) ;;
+            amixer)  pacotes+=(alsa-utils) ;;
+            *)       pacotes+=("$prog") ;;
+        esac
+    done
+    [ "${#faltam[@]}" -eq 0 ] && return 0
+    echo "Faltam programas que o h510-audio usa: ${faltam[*]}" >&2
+    echo "No Ubuntu, instale com: sudo apt install ${pacotes[*]}" >&2
+    echo "Nada foi alterado." >&2
+    exit 1
+}
+
 # Prepara um texto para ser procurado literalmente pelo awk/grep (sem que ( ) . etc. tenham
 # significado especial).
 literal() {
@@ -272,6 +294,7 @@ cmd_desinstalar() {
 # ativa o perfil analógico e põe o volume interno do receptor no máximo.
 cmd_aplicar() {
     validar_headroom
+    checar_programas wpctl pw-dump amixer python3
     local versao; versao="$(wp_versao)"
     echo "Aplicando a correção do $ROTULO (WirePlumber ${versao:-versão desconhecida})..."
     if wp_e_novo; then
@@ -417,8 +440,10 @@ cmd_detectar() {
     if [ ! -t 0 ]; then
         echo "O detectar faz perguntas: rode-o direto no terminal." >&2; exit 1
     fi
-    # Confere a folga antes das perguntas, para não gravar o receptor e depois falhar no aplicar.
+    # Confere a folga e os programas antes das perguntas, para não gravar o receptor e depois
+    # falhar no aplicar.
     validar_headroom
+    checar_programas wpctl pw-dump amixer python3
     # Placas USB: número da placa, ID USB e o nome e a identificação que o WirePlumber dá a elas.
     local info
     info="$(pw-dump 2>/dev/null | python3 -c '
