@@ -640,7 +640,7 @@ final do nome mudar. No `.lua`, o mesmo efeito vem do `*` no fim, que ali é um 
 | [`exemplos/50-h510-wp04.lua`](exemplos/50-h510-wp04.lua) | Configuração equivalente para WirePlumber 0.4 |
 | [`exemplos/50-h510-antigo-wp04.lua`](exemplos/50-h510-antigo-wp04.lua) | Registro da primeira solução em `.lua` (anterior ao projeto) |
 | [`docs/estudo.md`](docs/estudo.md) | Diagnóstico completo com as medições |
-| [`docs/img/`](docs/img) | Prints e foto do headset usados neste README e no estudo |
+| [`docs/img/`](docs/img) | Prints e foto do headset usados neste README e no estudo, e a imagem de prévia do repositório (`social-preview.png`) |
 | [`LICENSE`](LICENSE) | Licença do projeto (MIT) |
 
 ## Contribuindo
