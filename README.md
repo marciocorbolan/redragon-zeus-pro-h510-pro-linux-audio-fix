@@ -111,9 +111,14 @@ caso é este.
 - **Linux com PipeWire e WirePlumber**, o sistema de som padrão do Ubuntu desde a versão 22.10
   e da maioria das distribuições atuais. Para conferir, rode `wpctl status` no terminal: se
   aparecer uma lista de dispositivos de som, está tudo certo.
-- Os programas `wpctl`, `pw-dump`, `amixer` e `python3`. No Ubuntu, `wpctl`, `pw-dump` e
-  `python3` já vêm instalados; o `amixer` normalmente também, mas, se faltar, instale com
-  `sudo apt install alsa-utils`.
+- Os programas `wpctl`, `pw-dump`, `amixer` e `python3`. No Ubuntu, eles normalmente já vêm
+  instalados. Para garantir, instale todos de uma vez (o que já estiver instalado é mantido):
+
+  ```bash
+  sudo apt install wireplumber pipewire-bin alsa-utils python3
+  ```
+
+  Se faltar algum, o script também avisa qual é e como instalá-lo, sem alterar nada.
 - Não é preciso `sudo` para usar o script: tudo fica na sua pasta pessoal.
 
 Testado em Ubuntu 26.04.1 LTS, kernel 7.0, PipeWire 1.6.2, WirePlumber 0.5.13.
