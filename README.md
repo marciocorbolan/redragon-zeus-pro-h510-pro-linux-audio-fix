@@ -167,7 +167,9 @@ vez (no terminal, colar é `Ctrl+Shift+V`).
    ```
 
 3. Confira o resultado em **Configurações → Som**: em "Dispositivo de saída" deve aparecer
-   **"Saída analógica - H510-PRO Wireless headset"**. Não escolha "Saída digital (S/PDIF)".
+   **"Saída analógica - H510-PRO Wireless headset"**; se estiver outra, escolha essa. Não
+   escolha "Saída digital (S/PDIF)". O script não define a saída padrão por conta própria, para
+   não atrapalhar a troca entre Bluetooth e receptor pelo botão do fone.
 
    ![Configurações → Som com "Saída analógica - H510-PRO Wireless headset" selecionada](docs/img/som-saida.png)
 
@@ -179,7 +181,7 @@ desligar e religar o receptor.
 
 | Comando | O que faz |
 | ----- | ----- |
-| `h510-audio aplicar` | Cria a configuração, reinicia o som, ativa o perfil analógico, define o fone como saída padrão e põe o volume interno do receptor no máximo |
+| `h510-audio aplicar` | Cria a configuração, reinicia o som, ativa o perfil analógico e põe o volume interno do receptor no máximo |
 | `h510-audio status` | Mostra se a correção está ativa (veja o exemplo abaixo) |
 | `h510-audio reset` | Remove a configuração e as preferências de som salvas (volumes, perfis, saída padrão), guardando uma cópia, e reinicia o som |
 | `h510-audio detectar` | Para outros modelos: testa o receptor e, se você confirmar, aplica a correção nele (veja [Como usar em outros modelos](#como-usar-em-outros-modelos)) |

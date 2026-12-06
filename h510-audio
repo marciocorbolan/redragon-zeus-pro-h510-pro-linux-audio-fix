@@ -20,8 +20,7 @@
 #          digital por cabo óptico ou coaxial que o fone não tem;
 #        - não desligar o receptor para economizar energia e dar mais folga ao envio do som.
 #   2. Reinicia o sistema de som para a configuração valer.
-#   3. Ativa o perfil analógico, define o fone como saída padrão e põe o volume interno do
-#      receptor no máximo.
+#   3. Ativa o perfil analógico e põe o volume interno do receptor no máximo.
 #
 # O formato do arquivo depende da versão do WirePlumber: .conf a partir da 0.5 e .lua antes
 # dela. O script detecta a versão sozinho.
@@ -196,10 +195,11 @@ id_device_h510() {
 }
 
 # Ativa o perfil "Estéreo analógico" na hora, substituindo uma escolha salva antes nas
-# Configurações de som (como a "Saída digital (S/PDIF)", nome que o perfil digital tem lá),
-# e define o fone como saída padrão.
+# Configurações de som (como a "Saída digital (S/PDIF)", nome que o perfil digital tem lá).
+# Não define a saída padrão: o receptor fica sempre conectado, e gravá-lo como padrão deixaria
+# o Bluetooth do fone mudo ao trocar de modo pelo botão do fone.
 ativar_perfil() {
-    local id idx sink
+    local id idx
     id="$(id_device_h510)"
     [ -z "$id" ] && { echo "  (receptor USB não conectado: perfil não ajustado)"; return; }
     # Cada perfil tem um número; procura o número do perfil analógico na lista do receptor.
@@ -211,15 +211,7 @@ for o in json.load(sys.stdin)[:1]:
         if p.get('name') == os.environ['PERFIL']: print(p['index'])")" || true
     [ -z "$idx" ] && { echo "  (perfil Estéreo analógico não encontrado no receptor)"; return; }
     wpctl set-profile "$id" "$idx"
-    sleep 1
-    # Procura a saída do fone (o nome muda conforme o idioma do sistema) e a torna padrão.
-    sink="$(id_wpctl "$(literal "$NOME") (Estéreo analógico|Analog Stereo)")"
-    [ -n "$sink" ] && wpctl set-default "$sink"
-    if [ -n "$sink" ]; then
-        echo "  perfil Estéreo analógico ativado; o fone agora é a saída de som padrão"
-    else
-        echo "  perfil Estéreo analógico ativado, mas a saída do fone não foi encontrada para virar padrão"
-    fi
+    echo "  perfil Estéreo analógico ativado"
 }
 
 # Reinicia os programas de som para que a configuração nova seja lida.
