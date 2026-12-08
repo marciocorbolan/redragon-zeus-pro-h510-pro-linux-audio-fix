@@ -183,6 +183,9 @@ desligar e religar o receptor.
 | ----- | ----- |
 | `h510-audio aplicar` | Cria a configuração, reinicia o som, ativa o perfil analógico e põe o volume interno do receptor no máximo |
 | `h510-audio status` | Mostra se a correção está ativa (veja o exemplo abaixo) |
+| `h510-audio prioridade` | Ativa a [ordem automática de saídas](#prioridade-entre-cabo-usb-bluetooth-e-receptor) |
+| `h510-audio prioridade configurar` | Permite selecionar as saídas pelo nome |
+| `h510-audio prioridade remover` | Desativa a ordem automática configurada pelo script |
 | `h510-audio reset` | Remove a configuração e as preferências de som salvas (volumes, perfis, saída padrão), guardando uma cópia, e reinicia o som |
 | `h510-audio detectar` | Para outros modelos: testa o receptor e, se você confirmar, aplica a correção nele (veja [Como usar em outros modelos](#como-usar-em-outros-modelos)) |
 | `h510-audio desinstalar` | Remove a configuração, o receptor escolhido e o próprio script, e reinicia o som, sem mexer nas preferências de som salvas (veja [Desinstalar](#desinstalar)) |
@@ -204,6 +207,39 @@ h510-audio reset && h510-audio aplicar
 > do fone: volumes e qual saída/entrada é a padrão (por exemplo, as caixas de som ou o microfone
 > do notebook). Depois dele, confira essas escolhas em **Configurações → Som**. Uma cópia do que
 > foi removido fica em `~/.local/share/h510-audio/backup-<data-hora>/`.
+
+### Prioridade entre cabo USB, Bluetooth e receptor
+
+No WirePlumber 0.5 ou superior, você pode configurar a ordem automática do fone para
+preferir **cabo USB > Bluetooth > receptor 2,4 GHz**.
+
+Se você usa o H510-PRO, pareie o fone pelo Bluetooth e rode:
+
+```bash
+h510-audio prioridade
+```
+
+Para selecionar as saídas pelo nome, conecte o receptor e deixe disponíveis as saídas
+de cabo e Bluetooth que quiser cadastrar. Depois rode:
+
+```bash
+h510-audio prioridade configurar
+```
+
+Se você já cadastrou um receptor com `h510-audio detectar`, o script usa esse receptor e pede
+apenas as outras saídas. Você pode pular o cabo e o Bluetooth. As regras ficam salvas e são
+aplicadas quando as saídas cadastradas voltam a ficar disponíveis.
+
+O comando reinicia o sistema de som para aplicar a regra. Uma saída escolhida manualmente em
+**Configurações → Som** continua tendo precedência enquanto estiver disponível.
+
+Para remover a regra e manter a correção do receptor, rode:
+
+```bash
+h510-audio prioridade remover
+```
+
+Os comandos `reset` e `desinstalar` também removem a regra.
 
 ### Como ler o `status`
 
