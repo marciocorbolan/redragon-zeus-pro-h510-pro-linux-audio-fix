@@ -45,6 +45,7 @@ NOME_CONF="50-h510"
 # Pastas do WirePlumber: configurações do usuário e preferências salvas (volumes, perfis etc.).
 WP_CONF_DIR="$HOME/.config/wireplumber"
 WP_STATE_DIR="$HOME/.local/state/wireplumber"
+PRIORIDADE_CONF="$WP_CONF_DIR/wireplumber.conf.d/51-h510-prioridade.conf"
 # Onde a instalação do README põe o script; é o arquivo que o `desinstalar` apaga.
 SCRIPT_INSTALADO="$HOME/.local/bin/h510-audio"
 # Pasta onde o reset guarda a cópia do que remover, com data e hora no nome.
@@ -235,12 +236,161 @@ backup() {
 
 # --- Comandos --------------------------------------------------------------------------------
 
+regra_prioridade() {
+    cat <<EOF
+  {
+    matches = [ { node.name = "~$1" } ]
+    actions = { update-props = { priority.session = $2 } }
+  }
+EOF
+}
+
+# Lista as saídas disponíveis e devolve os três padrões na ordem de prioridade.
+selecionar_saidas() {
+    local dados
+    dados="$(pw-dump)"
+    python3 -c '
+import json, os, re, sys
+
+usb, bluetooth = {}, {}
+with os.fdopen(3) as arquivo:
+    objetos = json.load(arquivo)
+for objeto in objetos:
+    props = (objeto.get("info") or {}).get("props") or {}
+    if props.get("media.class") != "Audio/Sink":
+        continue
+    nome = props.get("node.name", "")
+    descricao = props.get("node.description") or props.get("node.nick") or nome
+    cabo = re.fullmatch(r"(alsa_output[.]usb-[A-Za-z0-9_.:+-]+)-[0-9]+[.].+", nome)
+    bt = re.fullmatch(r"bluez_output[.]((?:[0-9A-Fa-f]{2}[_:]){5}[0-9A-Fa-f]{2})(?:[.].*)?", nome)
+    if cabo:
+        usb.setdefault(cabo[1], descricao)
+    if bt:
+        bluetooth.setdefault(bt[1].upper().replace(":", "_"), descricao)
+
+def escolher(titulo, opcoes, opcional=False):
+    if not opcoes:
+        if opcional:
+            return ""
+        sys.exit("Conecte o receptor USB e rode prioridade de novo.")
+    chaves = list(opcoes)
+    print(titulo, file=sys.stderr)
+    for numero, chave in enumerate(chaves, 1):
+        print(f"  {numero}. {opcoes[chave]}", file=sys.stderr)
+    if opcional:
+        print("  0. Pular", file=sys.stderr)
+    print("Escolha: ", end="", file=sys.stderr, flush=True)
+    resposta = sys.stdin.readline().strip()
+    if opcional and resposta == "0":
+        return ""
+    for numero, chave in enumerate(chaves, 1):
+        if resposta == str(numero):
+            return chave
+    sys.exit("Seleção inválida.")
+
+cadastrado = sys.argv[1]
+if cadastrado:
+    if cadastrado not in usb:
+        sys.exit("Conecte o receptor cadastrado e rode prioridade de novo.")
+    receptor = cadastrado
+else:
+    receptor = escolher("Qual é a saída do receptor?", usb)
+cabo = escolher("Qual é a saída do cabo USB?", {k: v for k, v in usb.items() if k != receptor}, True)
+bt = escolher("Qual é a saída Bluetooth do fone?", bluetooth, True)
+
+def padrao(nome, sufixo):
+    return "^" + nome.replace(".", "[.]").replace("+", "[+]") + sufixo if nome else ""
+
+print(padrao(cabo, "-[0-9]+[.].*"))
+print("^bluez_output[.](" + bt + "|" + bt.replace("_", ":") + ")([.].*)?$" if bt else "")
+print(padrao(receptor, "-[0-9]+[.].*"))
+' "$1" 3<<< "$dados"
+}
+
+cmd_prioridade() {
+    local endereco="${1^^}" versao temporario dispositivos selecao cadastrado=""
+    local cabo='^alsa_output[.]usb-XiiSound_Technology_Corporation_H510-PRO_USB_Gaming_Headset-.*'
+    local receptor='^alsa_output[.]usb-XiiSound_Technology_Corporation_H510-PRO_Wireless_headset-.*'
+    local bluetooth ordem="receptor"
+    local -a encontrados
+    if [[ "$endereco" == "REMOVER" ]]; then
+        [ -e "$PRIORIDADE_CONF" ] || return 0
+        backup "$PRIORIDADE_CONF"
+        reiniciar_audio
+        return
+    fi
+    versao="$(wp_versao)"
+    if [ -z "$versao" ] || ! wp_e_novo; then
+        echo "A opção prioridade requer WirePlumber 0.5 ou mais novo." >&2
+        return 1
+    fi
+    if [[ "$endereco" == "CONFIGURAR" || ( -z "$endereco" && -f "$RECEPTOR_ARQ" ) ]]; then
+        checar_programas pw-dump python3
+        if [ -f "$RECEPTOR_ARQ" ]; then
+            carregar_receptor
+            cadastrado="${NODE_MATCH%\*}"
+        fi
+        selecao="$(selecionar_saidas "$cadastrado")"
+        mapfile -t encontrados <<< "$selecao"
+        cabo="${encontrados[0]}"
+        bluetooth="${encontrados[1]}"
+        receptor="${encontrados[2]}"
+    else
+        if [ -z "$endereco" ]; then
+            checar_programas bluetoothctl
+            dispositivos="$(bluetoothctl devices Paired)"
+            mapfile -t encontrados < <(awk '
+                $1 == "Device" {
+                    nome = $0
+                    sub(/^Device[[:space:]]+[^[:space:]]+[[:space:]]+/, "", nome)
+                    if (tolower(nome) ~ /(^|[^[:alnum:]])h510[- _]*pro([^[:alnum:]]|$)/)
+                        print toupper($2)
+                }' <<< "$dispositivos" | sort -u)
+            case "${#encontrados[@]}" in
+                0) echo "Pareie o H510-PRO nas configurações de Bluetooth e rode prioridade de novo." >&2; return 1 ;;
+                1) endereco="${encontrados[0]}" ;;
+                *) echo "Mais de um H510-PRO pareado. Informe um destes endereços:" >&2
+                   printf '  %s\n' "${encontrados[@]}" >&2
+                   return 1 ;;
+            esac
+        fi
+        if [[ ! "$endereco" =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]]; then
+            echo "Uso: $(basename "$0") prioridade [configurar | ENDEREÇO_BLUETOOTH | remover]" >&2
+            return 1
+        fi
+        bluetooth="^bluez_output[.](${endereco//:/_}|$endereco)([.].*)?\$"
+    fi
+
+    [ -z "$bluetooth" ] || ordem="Bluetooth > $ordem"
+    [ -z "$cabo" ] || ordem="cabo USB > $ordem"
+    mkdir -p "$(dirname "$PRIORIDADE_CONF")"
+    temporario="$(mktemp "${PRIORIDADE_CONF}.XXXXXX")"
+    {
+        echo "# Gerado por h510-audio prioridade: $ordem."
+        echo 'monitor.alsa.rules = ['
+        # O WirePlumber 0.5.13 fixa a saída Bluetooth de loopback em 2010.
+        [ -z "$cabo" ] || regra_prioridade "$cabo" 2200
+        regra_prioridade "$receptor" 1109
+        echo ']'
+        if [ -n "$bluetooth" ]; then
+            echo 'monitor.bluez.rules = ['
+            regra_prioridade "$bluetooth" 1200
+            echo ']'
+        fi
+    } > "$temporario"
+    mv -f "$temporario" "$PRIORIDADE_CONF"
+    reiniciar_audio
+    echo "Saídas cadastradas: $ordem."
+    echo "Uma saída padrão escolhida manualmente tem precedência."
+}
+
 # reset: remove a correção (inclusive a antiga em .lua) e as preferências de som salvas de
 # todos os dispositivos, guardando tudo no backup, e reinicia o som.
 cmd_reset() {
     echo "Voltando o som ao padrão do sistema..."
     backup "$WP_CONF_DIR/main.lua.d/$NOME_CONF.lua"
     backup "$WP_CONF_DIR/wireplumber.conf.d/$NOME_CONF.conf"
+    backup "$PRIORIDADE_CONF"
     # Preferências salvas pelo WirePlumber: volumes, perfis e saídas/entradas padrão.
     backup "$WP_STATE_DIR"
     # Receptor escolhido pelo `detectar` (sem ele, o script volta a valer para o H510-PRO).
@@ -261,7 +411,7 @@ cmd_desinstalar() {
     echo "Desinstalando o h510-audio..."
     local f b
     for f in "$WP_CONF_DIR/main.lua.d/$NOME_CONF.lua" "$WP_CONF_DIR/wireplumber.conf.d/$NOME_CONF.conf" \
-        "$RECEPTOR_ARQ"; do
+        "$PRIORIDADE_CONF" "$RECEPTOR_ARQ"; do
         [ -e "$f" ] && { rm -f "$f"; echo "  removido: ${f/#$HOME/\~}"; }
     done
     # Apaga as pastas que ficaram vazias (as que têm outros arquivos ficam).
@@ -529,12 +679,16 @@ case "${1:-}" in
     reset)    cmd_reset ;;
     aplicar)  carregar_receptor; cmd_aplicar ;;
     status)   carregar_receptor; cmd_status ;;
+    prioridade) cmd_prioridade "${2:-}" ;;
     detectar) cmd_detectar ;;
     desinstalar) cmd_desinstalar ;;
     *)
-        echo "Uso: $(basename "$0") {aplicar|status|reset|detectar|desinstalar}"
+        echo "Uso: $(basename "$0") {aplicar|status|prioridade|reset|detectar|desinstalar}"
         echo "  aplicar  aplica a correção (rode com o receptor USB conectado)"
         echo "  status   mostra se a correção está ativa"
+        echo "  prioridade  configura a ordem cabo USB, Bluetooth e receptor"
+        echo "  prioridade configurar  seleciona as saídas de som pelo nome"
+        echo "  prioridade remover  remove essa ordem automática"
         echo "  reset    desfaz a correção e apaga as preferências de som salvas (guarda uma cópia)"
         echo "  detectar para outros modelos: testa o receptor e, se você confirmar, aplica a correção nele"
         echo "  desinstalar remove a correção e o script (mantém as preferências de som salvas)"
